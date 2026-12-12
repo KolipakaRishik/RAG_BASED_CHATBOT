@@ -1,0 +1,25 @@
+# Environment & secrets
+.env
+
+# Virtual environment
+venv/
+.venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Runtime FAISS index & metadata persistence
+data/*.faiss
+data/*.index
+data/*.pkl
+data/*.json
+data/index_meta*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
