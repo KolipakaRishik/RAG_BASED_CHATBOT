@@ -1,9 +1,12 @@
-"""Groq LLM client with strict grounding system prompt, timeouts, and retries."""
+"""Groq LLM client with strict grounding prompt, model availability fallback, and retries."""
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
+import threading
 import time
 from typing import Sequence
 
@@ -15,11 +18,13 @@ from groq import (
     AuthenticationError,
     BadRequestError,
     Groq,
+    NotFoundError,
     RateLimitError,
 )
 
 from src.chatbot import (
     FALLBACK_RESPONSE,
+    LLM_FALLBACK_MODELS,
     LLM_MAX_RETRIES,
     LLM_MAX_TOKENS,
     LLM_MODEL_NAME,
@@ -29,6 +34,9 @@ from src.chatbot import (
 from src.retriever import RetrievedSource
 
 logger = logging.getLogger(__name__)
+
+_AVAILABLE_MODELS_LOCK = threading.Lock()
+_CACHED_AVAILABLE_MODELS: set[str] | None = None
 
 
 class LLMClientError(RuntimeError):
@@ -71,6 +79,78 @@ def _get_api_key() -> str:
     return api_key
 
 
+def _extract_groq_error_body(exc: APIStatusError) -> str:
+    """Extract the raw Groq error response body for clear diagnostic logging."""
+    body = getattr(exc, "body", None)
+    if body is not None:
+        try:
+            return json.dumps(body, ensure_ascii=False)
+        except TypeError:
+            return str(body)
+    response = getattr(exc, "response", None)
+    if response is not None:
+        try:
+            return response.text
+        except Exception:
+            pass
+    return str(exc)
+
+
+def _get_available_models(client: Groq) -> set[str] | None:
+    """Fetch and cache currently available Groq model IDs from /openai/v1/models."""
+    global _CACHED_AVAILABLE_MODELS
+    with _AVAILABLE_MODELS_LOCK:
+        if _CACHED_AVAILABLE_MODELS is not None:
+            return _CACHED_AVAILABLE_MODELS
+        try:
+            models_resp = client.models.list()
+            available = {m.id for m in getattr(models_resp, "data", []) if getattr(m, "id", None)}
+            if available:
+                _CACHED_AVAILABLE_MODELS = available
+                logger.info("Discovered %d available Groq model(s).", len(available))
+            return _CACHED_AVAILABLE_MODELS
+        except AuthenticationError:
+            raise
+        except APIStatusError as exc:
+            logger.warning(
+                "Could not list Groq models (HTTP %s): %s",
+                exc.status_code,
+                _extract_groq_error_body(exc),
+            )
+            return None
+        except Exception as exc:
+            logger.warning("Could not list Groq models (%s); using static fallback order.", exc)
+            return None
+
+
+def _build_candidate_models(primary_model: str, client: Groq) -> list[str]:
+    """Build an ordered, deduplicated list of candidate chat models to try."""
+    ordered: list[str] = []
+    for candidate in (primary_model, *LLM_FALLBACK_MODELS):
+        if candidate and candidate not in ordered:
+            ordered.append(candidate)
+
+    available = _get_available_models(client)
+    if not available:
+        return ordered
+
+    filtered = [m for m in ordered if m in available]
+    if filtered:
+        if primary_model not in available:
+            logger.warning(
+                "Configured model '%s' is not in Groq's active models list; falling back to %s.",
+                primary_model,
+                filtered,
+            )
+        return filtered
+
+    logger.warning(
+        "None of %s matched Groq's active models list; attempting configured list directly.",
+        ordered,
+    )
+    return ordered
+
+
 def generate_grounded_answer(
     query: str,
     sources: Sequence[RetrievedSource],
@@ -87,6 +167,15 @@ def generate_grounded_answer(
     api_key = _get_api_key()
     client = Groq(api_key=api_key, timeout=timeout)
 
+    try:
+        candidate_models = _build_candidate_models(model_name, client)
+    except AuthenticationError as exc:
+        body = _extract_groq_error_body(exc)
+        logger.error("Groq authentication failed (HTTP %s): %s", exc.status_code, body)
+        raise LLMClientError(
+            "Groq API authentication failed. Please verify that GROQ_API_KEY in .env is valid."
+        ) from exc
+
     context_block = format_context(sources)
     user_prompt = (
         f"CONTEXT:\n{context_block}\n\n"
@@ -96,70 +185,99 @@ def generate_grounded_answer(
     )
 
     last_error: Exception | None = None
-    for attempt in range(max_retries):
-        try:
-            response = client.chat.completions.create(
-                model=model_name,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt},
-                ],
-            )
-            content = (response.choices[0].message.content or "").strip()
-            return content if content else FALLBACK_RESPONSE
+    last_error_detail: str = ""
 
-        except AuthenticationError as exc:
-            logger.error("Groq authentication failed: %s", exc)
-            raise LLMClientError(
-                "Groq API authentication failed. Please verify that GROQ_API_KEY in .env is valid."
-            ) from exc
+    for active_model in candidate_models:
+        for attempt in range(max_retries):
+            try:
+                response = client.chat.completions.create(
+                    model=active_model,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                )
+                content = (response.choices[0].message.content or "").strip()
+                if content:
+                    content = re.sub(r"(\d)[\u202f\u00a0]+%", r"\1%", content)
+                    content = content.replace("\u202f", " ").replace("\u00a0", " ")
+                    content = re.sub(r"【(Source #[A-Za-z0-9_-]+)】", r"[\1]", content)
+                if active_model != model_name:
+                    logger.info("Succeeded using fallback Groq model '%s'.", active_model)
+                return content if content else FALLBACK_RESPONSE
 
-        except BadRequestError as exc:
-            logger.error("Groq bad request for model '%s': %s", model_name, exc)
-            raise LLMClientError(
-                f"Groq rejected the request for model '{model_name}'. Check model name and parameters."
-            ) from exc
+            except AuthenticationError as exc:
+                body = _extract_groq_error_body(exc)
+                logger.error("Groq authentication failed (HTTP %s): %s", exc.status_code, body)
+                raise LLMClientError(
+                    "Groq API authentication failed. Please verify that GROQ_API_KEY in .env is valid."
+                ) from exc
 
-        except (APITimeoutError, APIConnectionError, RateLimitError) as exc:
-            last_error = exc
-            wait_seconds = 1.0 * (2**attempt)
-            logger.warning(
-                "Transient Groq error (%s) on attempt %d/%d; retrying in %.1fs...",
-                type(exc).__name__,
-                attempt + 1,
-                max_retries,
-                wait_seconds,
-            )
-            if attempt < max_retries - 1:
-                time.sleep(wait_seconds)
+            except (NotFoundError, BadRequestError) as exc:
+                body = _extract_groq_error_body(exc)
+                last_error = exc
+                last_error_detail = f"HTTP {exc.status_code}: {body}"
+                logger.warning(
+                    "Groq model '%s' failed (%s); falling back to next model if available.",
+                    active_model,
+                    last_error_detail,
+                )
+                break  # Move immediately to next fallback model
 
-        except APIStatusError as exc:
-            last_error = exc
-            if exc.status_code >= 500 and attempt < max_retries - 1:
+            except (APITimeoutError, APIConnectionError, RateLimitError) as exc:
+                last_error = exc
+                if isinstance(exc, APIStatusError):
+                    last_error_detail = f"HTTP {exc.status_code}: {_extract_groq_error_body(exc)}"
+                else:
+                    last_error_detail = f"{type(exc).__name__}: {exc}"
                 wait_seconds = 1.0 * (2**attempt)
                 logger.warning(
-                    "Groq server error HTTP %s on attempt %d/%d; retrying in %.1fs...",
-                    exc.status_code,
+                    "Transient Groq error on model '%s' (%s) attempt %d/%d; retrying in %.1fs...",
+                    active_model,
+                    last_error_detail,
                     attempt + 1,
                     max_retries,
                     wait_seconds,
                 )
-                time.sleep(wait_seconds)
-            else:
-                logger.error("Groq API error (HTTP %s): %s", exc.status_code, exc)
-                raise LLMClientError(
-                    f"Groq API returned HTTP {exc.status_code}. Please try again shortly."
-                ) from exc
+                if attempt < max_retries - 1:
+                    time.sleep(wait_seconds)
 
-        except Exception as exc:
-            logger.exception("Unexpected error during Groq completion.")
-            raise LLMClientError(f"Unexpected LLM error: {exc}") from exc
+            except APIStatusError as exc:
+                body = _extract_groq_error_body(exc)
+                last_error = exc
+                last_error_detail = f"HTTP {exc.status_code}: {body}"
+                if exc.status_code >= 500 and attempt < max_retries - 1:
+                    wait_seconds = 1.0 * (2**attempt)
+                    logger.warning(
+                        "Groq server error on model '%s' (%s) attempt %d/%d; retrying in %.1fs...",
+                        active_model,
+                        last_error_detail,
+                        attempt + 1,
+                        max_retries,
+                        wait_seconds,
+                    )
+                    time.sleep(wait_seconds)
+                else:
+                    logger.error(
+                        "Groq API error on model '%s' (%s); trying next fallback model if available.",
+                        active_model,
+                        last_error_detail,
+                    )
+                    break
 
-    logger.error("Groq API failed after %d attempts: %s", max_retries, last_error)
+            except Exception as exc:
+                logger.exception("Unexpected error during Groq completion on '%s'.", active_model)
+                raise LLMClientError(f"Unexpected LLM error: {exc}") from exc
+
+    logger.error(
+        "All Groq model candidates %s failed. Last error: %s",
+        candidate_models,
+        last_error_detail or last_error,
+    )
     raise LLMClientError(
-        "Unable to reach Groq API after multiple retries. Check your network connection or rate limits."
+        f"Groq request failed across fallback models ({last_error_detail or last_error})."
     ) from last_error
 
 
@@ -175,4 +293,4 @@ if __name__ == "__main__":
         ans = generate_grounded_answer(sample.query, sample.sources)
         print("\nLLM Answer:", ans)
     except LLMClientError as err:
-        print("\nExpected configuration check:", err)
+        print("\nGroq error:", err)

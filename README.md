@@ -1,6 +1,6 @@
 # College FAQ RAG Chatbot (MITM)
 
-A strictly grounded, production-quality Retrieval-Augmented Generation (RAG) chatbot built for answering student and parent inquiries solely from a curated College FAQ CSV dataset (`data/college_faq.csv`), powered by Sentence Transformers, FAISS, Groq Llama 3.3, and a custom editorial dark-mode Streamlit interface.
+A strictly grounded, production-quality Retrieval-Augmented Generation (RAG) chatbot built for answering student and parent inquiries solely from a curated College FAQ CSV dataset (`data/college_faq.csv`), powered by Sentence Transformers, FAISS, Groq (`openai/gpt-oss-20b` with automatic model fallback), and a custom editorial dark-mode Streamlit interface.
 
 ---
 
@@ -18,7 +18,7 @@ A strictly grounded, production-quality Retrieval-Augmented Generation (RAG) cha
 - **Automated Data Cleaning (`src/data_loader.py`):** Loads CSV or JSON datasets, trims extraneous whitespace, drops blank/missing Q&A rows, deduplicates records, and logs exact cleaning statistics to the sidebar.
 - **Persistent Vector Search (`src/vector_store.py`):** Embeds FAQ documents once using `sentence-transformers/all-MiniLM-L6-v2` (384-dim L2-normalized vectors) and persists a FAISS `IndexFlatIP` index (exact cosine similarity) to `data/`.
 - **Threshold Gating & Light Re-ranking (`src/retriever.py`):** Combines semantic retrieval with light token overlap for ordering while enforcing the gate strictly on pure cosine similarity.
-- **Hardened Groq Client (`src/llm.py`):** Uses `llama-3.3-70b-versatile` at `temperature=0.0` with timeouts, exponential backoff retries, and user-friendly error messages.
+- **Hardened Groq Client (`src/llm.py`):** Queries `/openai/v1/models` to verify model availability, defaults to `openai/gpt-oss-20b` at `temperature=0.0` with automatic fallback (`openai/gpt-oss-120b`, `qwen/qwen3.8-27b`), timeouts, exponential backoff retries, and full Groq error-body logging.
 - **Editorial Dark-Mode UI (`app.py`):** Custom glassmorphic cards, animated aurora hero header, stage-by-stage thinking indicator, typewriter reveal, `[Source #ID]` citation pills, color-coded similarity bars, 6 suggested topic chips, CSV/JSON upload with auto re-indexing, and Markdown transcript export.
 - **Built-In Evaluation Dashboard:** Second tab in `app.py` (and CLI `--evaluate` mode) runs 15 factual, paraphrased, out-of-dataset, and near-miss test cases, plotting cosine scores against the threshold gate and generating `test_report.md`.
 
@@ -30,7 +30,7 @@ A strictly grounded, production-quality Retrieval-Augmented Generation (RAG) cha
 - **Data Processing:** Pandas, NumPy
 - **Embeddings:** `sentence-transformers` (`sentence-transformers/all-MiniLM-L6-v2`)
 - **Vector Store:** `faiss-cpu` (`IndexFlatIP` on L2-normalized vectors)
-- **LLM Inference:** Groq SDK (`llama-3.3-70b-versatile`, `temperature=0.0`)
+- **LLM Inference:** Groq SDK (`openai/gpt-oss-20b` with automatic model fallback, `temperature=0.0`)
 - **Frontend & Charts:** Streamlit (heavy custom CSS), Plotly
 - **Configuration:** `python-dotenv`
 
